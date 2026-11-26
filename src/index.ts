@@ -214,6 +214,7 @@ export function apply(ctx: Context, config: Config): void {
   // settled, rather than here.
 
   const agentTeamsRuntime = registerAgentTeamsTools(ctx, resolved)
+  ctx.provide('harnessProjectTeamDispatch', { run: agentTeamsRuntime.dispatchProjectTeam })
   installTeamCapabilities(ctx, {
     stateDir: resolved.stateDir,
     isPendingMember: agentTeamsRuntime.isPendingMember,

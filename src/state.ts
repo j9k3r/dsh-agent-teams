@@ -1191,7 +1191,7 @@ export async function archiveTeamDir(stateRoot: string, teamId: string): Promise
   await mkdir(archiveRoot, { recursive: true })
   const source = join(stateRoot, teamId)
   const target = join(archiveRoot, teamId)
-  const previous = join(archiveRoot, `.${teamId}.previous-${randomUUID()}`)
+  const previous = join(archiveRoot, `.history-${randomUUID()}`)
   let displaced = false
   try {
     // The same Windows EPERM-on-rename applies at the directory boundary: a
@@ -1223,9 +1223,8 @@ export async function archiveTeamDir(stateRoot: string, teamId: string): Promise
     throw error
   }
 
-  // The new generation is authoritative. A failed cleanup only leaves a
-  // hidden recovery directory, which archive discovery deliberately ignores.
-  if (displaced) await rm(previous, { recursive: true, force: true }).catch(() => undefined)
+  // Retain the displaced generation for cross-chat history.
+
 }
 
 /**

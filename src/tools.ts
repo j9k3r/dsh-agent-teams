@@ -150,6 +150,7 @@ export type StagedPlanMutation =
 
 /** Runtime bridge shared by model-facing tools and the Web staging surface. */
 export interface AgentTeamsRuntime {
+  dispatchProjectTeam(workspace: string, teamId: string, captain: Agent): Promise<void>
   isPendingMember(agent: Agent): boolean
   updateStagedPlan(captain: Agent, teamId: string, mutation: StagedPlanMutation, signal?: AbortSignal): Promise<TeamState>
   updateStagedPlanBatch(captain: Agent, teamId: string, mutations: readonly StagedPlanMutation[], signal?: AbortSignal): Promise<TeamState>
@@ -1879,10 +1880,12 @@ export function registerAgentTeamsTools(ctx: Context, config: ToolsConfig): Agen
       attempt_id: { type: 'string', description: 'Members must explicitly include the current attempt_id from their assignment/claim in EVERY update, including failed reviews with findings. If omitted, retry with the same current id; omission does not revoke the attempt.' },
       status: {
         type: 'string',
-        enum: ['in_progress', 'completed', 'failed', 'cancelled'],
-        description: 'New status (in_progress, completed, failed, cancelled).',
+        enum: ['in_progress', 'completed', 'failed', 'cancelled', 'blocked'],
+        description: 'Use blocked with a checkpoint and prerequisite to park an active task.',
       },
       output: { type: 'string', description: 'Original result summary; immutable after completion/failure.' },
+      blocker_subject: { type: 'string', description: 'New prerequisite required before the task can continue. Save a checkpoint in output and end this turn.' },
+      blocker_assignee: { type: 'string', description: 'Optional member to handle this prerequisite.' },
       evidence_note: { type: 'string', description: 'Append-only supplementary observation on a terminal task. Does not reopen work or change the original result.' },
       verdict: {
         type: 'string',
@@ -1985,9 +1988,43 @@ export function registerAgentTeamsTools(ctx: Context, config: ToolsConfig): Agen
             throw new Error(`stale attempt for task ${task.id}: expected the current attempt_id; stop work and request fresh assignment`)
           }
         }
+        if (args.status === 'blocked') {
+          if (identity.kind !== 'member' || task.status !== 'in_progress' || !task.attemptId || args.attempt_id !== task.attemptId) {
+            throw new Error('Only the member holding the active attempt can park it.')
+          }
+          const title = args.blocker_subject?.trim()
+          const checkpoint = args.output?.trim()
+          if (!title || title.length > 500 || !checkpoint || checkpoint.length > 16000) {
+            throw new Error('Provide a blocker_subject (up to 500 characters) and an output checkpoint (up to 16000).')
+          }
+          if (args.blocker_assignee !== undefined) requireMember(fresh, args.blocker_assignee)
+          const now = Date.now()
+          const blocker: TeamTask = {
+            id: `t${++fresh.taskSeq}`, subject: title, description: checkpoint,
+            status: 'pending', dependencies: [], kind: 'work', attempt: 0,
+            assignee: args.blocker_assignee, createdAt: now, updatedAt: now,
+          }
+          // Keep one source of truth: the checkpoint, prerequisite and revoked
+          // generation reach disk in the same write under the scheduler's lock.
+          invalidateTaskAttempt(task, identity.name)
+          task.description = [task.description, `Checkpoint before ${blocker.id}: ${checkpoint}`].filter(Boolean).join('\n\n')
+          task.dependencies.push(blocker.id)
+          fresh.tasks.push(blocker)
+          await writeTeam(stateRoot, fresh)
+          const session = captainSessionOf(ctx, fresh.captainSessionId, caller.session)
+          appendTeamEvent(ctx, session, 'agent-teams/task-created', {
+            teamId: fresh.id, taskId: blocker.id, subject: title, dependencies: [],
+            assignee: blocker.assignee, kind: 'work',
+          })
+          appendTeamEvent(ctx, session, 'agent-teams/task-updated', {
+            teamId: fresh.id, taskId: task.id, status: task.status, assignee: identity.name,
+          })
+          return { task_id: task.id, status: 'blocked', attempt: task.attempt ?? 0,
+            follow_up: `Waiting for ${blocker.id}. End this turn. The scheduler will deliver the prerequisite result with your next assignment.` }
+        }
         if (TERMINAL_TASK_STATUSES.includes(task.status)) {
           const appended = appendTaskEvidence(task, {
-            ...args, findings: parseFindings(args.findings), changedPaths: normalizeBlankOptionalTaskFields(args).changedPaths,
+            ...args, status: args.status, findings: parseFindings(args.findings), changedPaths: normalizeBlankOptionalTaskFields(args).changedPaths,
             acceptanceResults: parseAcceptanceResults(args.acceptanceResults), commandsRun: parseCommandResults(args.commandsRun),
           }, identity.name)
           if (appended) await writeTeam(stateRoot, fresh)
@@ -2571,6 +2608,12 @@ export function registerAgentTeamsTools(ctx: Context, config: ToolsConfig): Agen
   ))
 
   const runtime: AgentTeamsRuntime = {
+    async dispatchProjectTeam(workspace, teamId, captain) {
+      if (captain.session.header.cwd !== workspace || captain.session.header.origin) return
+      const team = await readTeam(stateRootOf(workspace, config), teamId)
+      if (team?.captainSessionId !== captain.id || team.phase === 'staged' || team.halted) return
+      await scheduler.kickTeam(workspace, teamId, captain)
+    },
     isPendingMember: memberSelections.isPendingMember,
     updateStagedPlan,
     updateStagedPlanBatch,

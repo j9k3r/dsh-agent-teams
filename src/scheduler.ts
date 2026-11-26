@@ -75,13 +75,6 @@ export interface DispatchTicket {
   readonly attempt: number
   readonly attemptId: string
   readonly previousAssignee?: string
-  /** True when this ticket rotates an unobserved durable open attempt. */
-  readonly recoveredOwned: boolean
-  /** Original task generation, used to restore a failed automatic recovery. */
-  readonly previousStatus?: 'claimed' | 'in_progress'
-  readonly previousAttempt?: number
-  readonly previousAttemptId?: string
-  readonly previousResult?: Pick<TeamTask, 'output' | 'verdict' | 'findings' | 'changedPaths' | 'acceptanceResults' | 'commandsRun'>
   readonly subject: string
   readonly description?: string
   readonly teamDescription?: string
@@ -267,7 +260,7 @@ ${structuredCompletion}
 Attempt: ${ticket.attempt}
 Attempt id: ${ticket.attemptId}
 
-Call agent_teams_claim_task for ${ticket.taskId}; it will return this same attempt_id. Include attempt_id=${ticket.attemptId} in every agent_teams_update_task call. If it is rejected as stale, stop work because the task was reassigned. claimed cannot jump to completed. Mark in_progress first, then completed or failed. Include attempt_id on every update. Then send_message to captain with source_task_id and source_attempt_id and become idle.
+Call agent_teams_claim_task for ${ticket.taskId}; it will return this same attempt_id. Include attempt_id=${ticket.attemptId} in every agent_teams_update_task call. If it is rejected as stale, stop work because the task was reassigned. If blocked, park your in_progress task with status=blocked, blocker_subject, and a checkpoint in output. End your turn, then use the checkpoint and dependency output when reassigned. claimed cannot jump to completed. Mark in_progress first, then completed or failed. Include attempt_id on every update. Then send_message to captain with source_task_id and source_attempt_id and become idle.
 When finishing: use status=completed only when the task's success criteria are satisfied; use status=failed when blocking findings or validation failures mean downstream work must not proceed; include a concise output in either case. Quality kinds must submit structured fields: review/requirements need verdict=pass to complete (needs_revision/reject must fail with findings); implementation/repair/verification/integration need acceptanceResults and commandsRun, while implementation/repair also need in-scope changedPaths. Use status values "passed" or "failed" inside those arrays. After the work and verification finish, call agent_teams_update_task immediately; do not wait for captain confirmation and do not continue exploring. Do not approve your own implementation. Mail is not a formal next review. Completed work must not be repeated to attach late evidence: call update_task on the original task with its attempt_id and acceptanceResults/commandsRun/evidence_note; supplements are append-only and cannot change its verdict. Treat the dependency results above as source material. Do not ignore them. Work only this task and only its in-scope paths in this turn.
 
 State policy: ${stateDir}/${teamId}/ is read-only diagnostics; mutate team state only through agent_teams_* tools.`
@@ -361,17 +354,9 @@ export function installTeamScheduler(ctx: Context, config: SchedulerConfig): Tea
           const currentMember = fresh.members.find(candidate => candidate.name === memberName && candidate.status !== 'removed')
           if (currentMember === undefined || !isMemberAvailable(ctx, currentMember)) return undefined
           const owned = ownedOpenTask(fresh.tasks, currentMember.name)
-          // An idle edge observed by this scheduler parks the exact open
-          // capability. Harness may dispose its AgentHandle after settlement,
-          // so registry absence is not evidence that the owner was lost. Keep
-          // the marker sticky across later kicks; only a durable attempt that
-          // this process has not observed is eligible for one cold recovery.
-          const parkedAttemptId = parkedAttempts.get(currentMember.id)
-          const recoverOwned = owned !== undefined
-            && (owned.attemptId === undefined || owned.attemptId !== parkedAttemptId)
-          const task = recoverOwned ? owned : owned === undefined
-            ? nextReadyTask(fresh.tasks, currentMember.name)
-            : undefined
+          // Reconcile an outstanding attempt with its owner before retrying side effects.
+          if (owned !== undefined) return undefined
+          const task = nextReadyTask(fresh.tasks, currentMember.name)
           if (task === undefined) {
             if (currentMember.status !== 'idle') {
               currentMember.status = 'idle'
@@ -380,13 +365,6 @@ export function installTeamScheduler(ctx: Context, config: SchedulerConfig): Tea
             return undefined
           }
           const previousAssignee = task.assignee
-          const previousStatus = recoverOwned ? task.status as 'claimed' | 'in_progress' : undefined
-          const previousAttempt = recoverOwned ? task.attempt : undefined
-          const previousAttemptId = recoverOwned ? task.attemptId : undefined
-          const previousResult = recoverOwned ? {
-            output: task.output, verdict: task.verdict, findings: task.findings,
-            changedPaths: task.changedPaths, acceptanceResults: task.acceptanceResults, commandsRun: task.commandsRun,
-          } : undefined
           const attemptId = beginTaskAttempt(task, currentMember.name)
           // A verdict must be able to say which revision was on disk when it
           // started, so a review that runs while someone else edits the tree
@@ -395,12 +373,6 @@ export function installTeamScheduler(ctx: Context, config: SchedulerConfig): Tea
             const scope = verdictScopePatterns(fresh, task)
             if (scope.length > 0) task.verdictStartSnapshot = snapshotWorkspacePaths(workspace, scope)
           }
-          // A recovered generation is parked before delivery. This makes each
-          // (member, attempt) recovery idempotent even if every status poll
-          // sees a disposed handle. Fresh pending work remains unparked so a
-          // genuinely lost first delivery can be recovered once.
-          if (recoverOwned) parkedAttempts.set(currentMember.id, attemptId)
-          else parkedAttempts.delete(currentMember.id)
           currentMember.status = 'working'
           await writeTeam(stateRoot, fresh)
           const profileSeedId = taskProfileSeedId(task)
@@ -412,11 +384,6 @@ export function installTeamScheduler(ctx: Context, config: SchedulerConfig): Tea
             attempt: task.attempt ?? 1,
             attemptId,
             previousAssignee,
-            recoveredOwned: recoverOwned,
-            ...previousResult === undefined ? {} : { previousResult },
-            ...previousStatus === undefined ? {} : { previousStatus },
-            ...previousAttempt === undefined ? {} : { previousAttempt },
-            ...previousAttemptId === undefined ? {} : { previousAttemptId },
             subject: task.subject,
             description: task.description,
             teamDescription: fresh.description,
@@ -464,22 +431,9 @@ export function installTeamScheduler(ctx: Context, config: SchedulerConfig): Tea
           if (fresh === undefined) return
           const task = fresh.tasks.find(candidate => candidate.id === ticket.taskId)
           if (task?.attemptId !== ticket.attemptId) return
-          if (ticket.recoveredOwned && ticket.previousStatus !== undefined && ticket.previousAttemptId !== undefined) {
-            // Recovery delivery failed. Restore the durable generation instead
-            // of returning it to pending, then keep it parked so later status
-            // kicks cannot spend an unbounded sequence of fresh attempts.
-            task.status = ticket.previousStatus
-            task.assignee = ticket.previousAssignee
-            task.attempt = ticket.previousAttempt
-            task.attemptId = ticket.previousAttemptId
-            Object.assign(task, ticket.previousResult)
-            parkedAttempts.set(ticket.memberId, ticket.previousAttemptId)
-          } else {
-            task.status = 'pending'
-            task.assignee = ticket.previousAssignee
-            task.attemptId = undefined
-            parkedAttempts.delete(ticket.memberId)
-          }
+          task.status = 'pending'
+          task.assignee = ticket.previousAssignee
+          task.attemptId = undefined
           task.handoffId = undefined
           task.reassigning = false
           task.updatedAt = Date.now()
