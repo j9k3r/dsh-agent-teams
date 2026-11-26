@@ -228,7 +228,7 @@ test('team-write failure leaves the parked notice retryable', async t => {
 test('idle during an in-flight dispatch does not announce the new attempt as parked', async t => {
   let release
   const delivery = new Promise(resolve => { release = resolve })
-  const f = await fixture(t, 'in_progress', () => delivery)
+  const f = await fixture(t, 'pending', () => delivery)
   f.member.status = 'idle'
   const kicking = f.kick()
   let attemptId

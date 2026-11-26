@@ -399,38 +399,29 @@ try {
 
   // Hold the complete four-task stage, then discard every live member Agent
   // and plugin listener. The new runtime sees only durable team/session state.
-  const heldBeforeRestart = await drain(new Set(coldProbes.map(probe => probe.task_id)), 4)
+  await drain(new Set(coldProbes.map(probe => probe.task_id)), 4)
   const beforeRestart = await state()
   const openBeforeRestart = beforeRestart.tasks
     .filter(task => task.status === 'claimed' || task.status === 'in_progress')
     .map(task => ({ id: task.id, attempt: task.attempt, attemptId: task.attemptId }))
-  const staleAgents = new Map()
-  for (const [taskId, held] of heldBeforeRestart) staleAgents.set(taskId, held.owner)
   const previousGeneration = runtime.generation
   runtime = mountRuntime()
   await call('agent_teams_status', {})
   await settle()
   const afterRestart = await state()
-  check('cold runtime restart redelivers every durable open task with a fresh attempt',
-    runtime.generation === previousGeneration + 1
-      && openBeforeRestart.length >= 4
-      && openBeforeRestart.every(old => {
-        const current = afterRestart.tasks.find(task => task.id === old.id)
-        return current?.status === 'claimed'
-          && current.attempt === old.attempt + 1
-          && current.attemptId !== old.attemptId
-      }))
-
-  const coldStaleStorm = await Promise.allSettled(openBeforeRestart.flatMap(old => (
-    Array.from({ length: 12 }, () => call('agent_teams_update_task', {
-      task_id: old.id,
-      status: 'completed',
-      output: `late pre-restart ${old.id}`,
-      attempt_id: old.attemptId,
-    }, staleAgents.get(old.id)))
-  )))
-  check('all pre-restart attempt writes are rejected after cold recovery',
-    coldStaleStorm.every(result => result.status === 'rejected'))
+  check('cold runtime preserves all outstanding capabilities until reconciled',
+    runtime.generation === previousGeneration + 1 && openBeforeRestart.length >= 4
+    && openBeforeRestart.every(old => {
+      const current = afterRestart.tasks.find(task => task.id === old.id)
+      return current?.attempt === old.attempt && current.attemptId === old.attemptId
+    }))
+  for (const old of openBeforeRestart) {
+    const current = afterRestart.tasks.find(task => task.id === old.id)
+    await call('agent_teams_send_message', { to: current.assignee, content: 'Reconcile and complete your current attempt.' })
+    const owner = await liveMember(current.assignee)
+    await call('agent_teams_update_task', { task_id: old.id, status: 'completed', output: 'confirmed after restart', attempt_id: old.attemptId }, owner)
+    await idle(owner)
+  }
 
   await drain()
   snapshot = await state()

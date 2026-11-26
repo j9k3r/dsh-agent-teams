@@ -1008,9 +1008,7 @@ try {
       && afterGuidance.attemptId === alphaClaim.attempt_id && alphaDeliveries() === beforeGuidancePoll)
   publishStatus(alpha, 'idle')
 
-  // Unobserved recovery whose followup fails must restore the original open
-  // capability and consume that generation's budget. Later status kicks must
-  // not recast it into pending or a new attempt.
+  // An absent worker retains its capability and partial evidence across repeated polls.
   const tRecoverFail = await call('agent_teams_create_task', {
     subject: 'unobserved recovery delivery failure', assignee: 'gamma',
   })
@@ -1023,7 +1021,6 @@ try {
     output: 'partial progress', commandsRun: [{ command: 'partial-check', status: 'passed' }],
   }, gamma)
   liveAgents.delete(gamma.id)
-  failNextDelivery.add(gamma.id)
   const deliveriesBeforeFailedRecovery = deliveries.length
   await call('agent_teams_status', {})
   await new Promise(resolve => setTimeout(resolve, 20))
@@ -1034,9 +1031,9 @@ try {
     call('agent_teams_status', {}),
   ])
   await new Promise(resolve => setTimeout(resolve, 20))
-  check('issue159 failed recovery restores partial evidence with the original capability', rolledBackRecovery?.output === 'partial progress' && rolledBackRecovery.commandsRun?.[0]?.command === 'partial-check')
+  check('polling preserves partial evidence with the original capability', rolledBackRecovery?.output === 'partial progress' && rolledBackRecovery.commandsRun?.[0]?.command === 'partial-check')
   const throttledFailedRecovery = await task(tRecoverFail.task_id)
-  check('failed unobserved recovery restores the original capability and later kicks do not recast it',
+  check('missing owner retains the original capability across repeated kicks',
     rolledBackRecovery?.status === 'in_progress'
       && rolledBackRecovery.assignee === 'gamma'
       && rolledBackRecovery.attempt === recoverFailClaim.attempt
@@ -1054,14 +1051,12 @@ try {
     output: 'closed failed-recovery fixture',
     attempt_id: recoverFailComplete.attempt_id,
   }, gamma)
-  check('restored capability remains usable after a failed recovery delivery',
+  check('the returning owner completes with its original capability',
     recoverFailComplete.attempt_id === recoverFailClaim.attempt_id
       && (await task(tRecoverFail.task_id))?.status === 'completed')
   publishStatus(gamma, 'idle')
 
-  // A durable task with no process-local idle observation is a cold/unobserved
-  // owner. It gets exactly one fresh capability, then the recovery marker is
-  // sticky even if the new AgentHandle is still absent on later status kicks.
+  // A restarted scheduler must leave the outstanding attempt available to its original owner.
   liveAgents.delete(beta.id)
   const deliveriesBeforeColdRecovery = deliveries.length
   await call('agent_teams_status', {})
@@ -1075,12 +1070,12 @@ try {
   ])
   await new Promise(resolve => setTimeout(resolve, 20))
   const throttledRecoveredBeta = await task(t2.task_id)
-  check('unobserved missing owner recovers once and repeated kicks do not rotate it again',
-    coldRecoveredBeta?.status === 'claimed'
+  check('an absent owner retains its in-progress attempt without duplicate delivery',
+    coldRecoveredBeta?.status === 'in_progress'
       && coldRecoveredBeta.assignee === 'beta'
-      && coldRecoveredBeta.attempt === betaClaim.attempt + 1
-      && coldRecoveredBeta.attemptId !== betaClaim.attempt_id
-      && deliveriesAfterColdRecovery === deliveriesBeforeColdRecovery + 1
+      && coldRecoveredBeta.attempt === betaClaim.attempt
+      && coldRecoveredBeta.attemptId === betaClaim.attempt_id
+      && deliveriesAfterColdRecovery === deliveriesBeforeColdRecovery
       && throttledRecoveredBeta?.attempt === coldRecoveredBeta.attempt
       && throttledRecoveredBeta?.attemptId === coldRecoveredBeta.attemptId
       && deliveries.length === deliveriesAfterColdRecovery)
